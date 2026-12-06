@@ -1,0 +1,36 @@
+name: New BANKNIFTY Telegram Signal Bot
+
+on:
+  schedule:
+    # सोमवार ते शुक्रवार, सकाळी 9:15 ते दुपारी 3:30 IST दरम्यान दर 5 मिनिटांनी
+    - cron: "*/5 3-9 * * 1-5"
+    - cron: "0 10 * * 1-5"
+  workflow_dispatch:
+
+jobs:
+  run-new-signal-bot:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install dependencies
+        run: |
+          pip install --upgrade pip
+          pip install smartapi-python pyotp requests pandas numpy
+
+      - name: Execute New BANKNIFTY Signal Script
+        env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_TOTP_KEY: ${{ secrets.ANGEL_TOTP_KEY }}
+          NEW_TELEGRAM_BOT_TOKEN: ${{ secrets.NEW_TELEGRAM_BOT_TOKEN }}
+          NEW_TELEGRAM_CHAT_ID: ${{ secrets.NEW_TELEGRAM_CHAT_ID }}
+        run: python new_banknifty_signal_bot.py
+        
