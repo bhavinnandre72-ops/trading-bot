@@ -1,168 +1,341 @@
-import datetime
 import os
-import numpy as np
-import pandas as pd
+import time
 import pyotp
 import requests
+import numpy as np
+import pandas as pd
+from datetime import datetime, timedelta
 from SmartApi import SmartConnect
 
-# --- Environment Variables (GitHub Secrets मधून येतील) ---
-API_KEY = os.environ.get("ANGEL_API_KEY", "iemEXsyV")
-CLIENT_ID = os.environ.get("ANGEL_CLIENT_ID", "B253694")
-MPIN = os.environ.get("ANGEL_MPIN", "7172")
-TOTP_KEY = os.environ.get("ANGEL_TOTP_KEY", "D4YNATHBA3VFIW5C7YUQPJNVIE")
+# ==========================================
+# १. कॉन्फिगरेशन (सेटिंग्ज)
+# ==========================================
+CONFIG = {
+    "symbol": "BANKNIFTY",
+    "exchange": "NFO",
+    "interval": "FIVE_MINUTE",     # Angel One 5-minute interval
+    "kc_length": 20,
+    "kc_mult": 1.5,
+    "mc_length": 14,
+    "rr_ratio": 1.0,               # 1:1 (नवीन), 2.0 (1 महिना अनुभव), 3.0 (6 महिने अनुभव)
+    "paper_capital": 100000.0,     # पेपर ट्रेडिंगसाठी सुरुवातीचा फंड (₹1,00,000)
+    "lots_per_trade": 1,           # प्रति एंट्री १ लॉट
+    "lot_size": 30,                # बँक निफ्टी लॉट साईझ (सध्याच्या नियमांनुसार तपासा)
+    "max_trades_per_day": 3,       # दिवसात जास्तीत जास्त ३ एंट्री
+    "lookback_days": 7,            # मागच्या ७ दिवसांचा डेटा
+}
 
-TELEGRAM_BOT_TOKEN = os.environ.get(
-    "TELEGRAM_BOT_TOKEN", "9208402540:AAELvOPh7JqSfRUL5Ls64BG9R20cd5mwDAo"
-)
-TELEGRAM_CHAT_ID = os.environ.get("TELEGRAM_CHAT_ID", "1486399523")
+ANGEL_API_KEY = os.getenv("iemEXsyV", "")
+ANGEL_CLIENT_ID = os.getenv("B253694", "")
+ANGEL_MPIN = os.getenv("7172", "")
+ANGEL_TOTP_SECRET = os.getenv("D4YNATHBA3VFIW5C7YUQPJNVIE", "")
+BANKNIFTY_OPT_TOKEN = os.getenv("BANKNIFTY_OPT_TOKEN", "")
 
-INITIAL_PAPER_CAPITAL = 180000.0
-MAX_DAILY_ENTRIES = 3
-
-
-def send_telegram(message: str):
-  url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-  payload = {
-      "chat_id": TELEGRAM_CHAT_ID,
-      "text": message,
-      "parse_mode": "Markdown",
-  }
-  resp = requests.post(url, data=payload, timeout=15)
-  return resp.json()
-
-
-def compute_indicators(df: pd.DataFrame, kc_period=20, atr_period=10, mult=2.0):
-  data = df.copy()
-  data["datetime"] = pd.to_datetime(data["datetime"])
-  data["date"] = data["datetime"].dt.date
-
-  tp = (data["high"] + data["low"] + data["close"]) / 3.0
-  cum_vol = data["volume"].groupby(data["date"]).cumsum().replace(0, np.nan)
-  data["vwap"] = (tp * data["volume"]).groupby(data["date"]).cumsum() / cum_vol
-
-  prev_close = data["close"].shift(1)
-  tr = pd.concat(
-      [
-          data["high"] - data["low"],
-          (data["high"] - prev_close).abs(),
-          (data["low"] - prev_close).abs(),
-      ],
-      axis=1,
-  ).max(axis=1)
-  atr = tr.rolling(atr_period).mean()
-
-  kc_basis = data["close"].ewm(span=kc_period, adjust=False).mean()
-  data["kc_upper"] = kc_basis + (mult * atr)
-  data["kc_lower"] = kc_basis - (mult * atr)
-  data["mc_dynamic"] = data["close"].ewm(span=20, adjust=False).mean()
-  data["is_green"] = data["close"] > data["open"]
-  return data
+TELEGRAM_BOT_TOKEN = os.getenv("9208402540:AAELvOPh7JqSfRUL5Ls64BG9R20cd5mwDAo", "")
+TELEGRAM_CHAT_ID = os.getenv("1486399523", "")
 
 
-def check_signal(prev_row: pd.Series, curr_row: pd.Series) -> dict | None:
-  if pd.isna(curr_row["vwap"]) or pd.isna(curr_row["kc_lower"]):
-    return None
+# ==========================================
+# २. ANGEL ONE SMARTAPI कनेक्शन आणि डेटा फेचिंग
+# ==========================================
+def login_angel_smartapi() -> SmartConnect:
+    if not all([ANGEL_API_KEY, ANGEL_CLIENT_ID, ANGEL_MPIN, ANGEL_TOTP_SECRET]):
+        raise ValueError("Angel One चे सर्व ENV/Secrets (API_KEY, CLIENT_ID, MPIN, TOTP_SECRET) सेट करा.")
 
-  setup_a = (
-      curr_row["is_green"]
-      and prev_row["vwap"] <= prev_row["kc_lower"] * 1.002
-      and curr_row["close"] > curr_row["kc_lower"]
-      and curr_row["vwap"] >= curr_row["kc_lower"]
-  )
+    smart_api = SmartConnect(api_key=ANGEL_API_KEY)
+    totp_code = pyotp.TOTP(ANGEL_TOTP_SECRET).now()
+    session_data = smart_api.generateSession(ANGEL_CLIENT_ID, ANGEL_MPIN, totp_code)
 
-  mc_near_lower = (curr_row["mc_dynamic"] >= curr_row["kc_lower"]) and (
-      curr_row["mc_dynamic"] <= curr_row["kc_lower"] * 1.015
-  )
-  setup_b = (
-      curr_row["is_green"]
-      and (curr_row["vwap"] > curr_row["mc_dynamic"])
-      and mc_near_lower
-      and (prev_row["close"] <= curr_row["kc_lower"] * 1.003)
-      and (curr_row["close"] > curr_row["kc_lower"])
-  )
+    if not session_data or not session_data.get("status"):
+        raise RuntimeError(f"Angel One Login अयशस्वी: {session_data}")
 
-  if setup_a or setup_b:
-    entry = float(curr_row["close"])
-    sl = float(curr_row["kc_lower"])
-    risk = max(entry - sl, 1.0)
-    return {
-        "setup": "Setup A (VWAP+KC Lower)" if setup_a else "Setup B (MC Dynamic)",
-        "entry": round(entry, 2),
-        "sl": round(sl, 2),
-        "t1": round(entry + risk, 2),
-        "t2": round(entry + risk * 2, 2),
-        "t3": round(entry + risk * 3, 2),
-        "candle_time": str(curr_row["datetime"]),
-    }
-  return None
+    return smart_api
 
 
-def main():
-  ist_now = datetime.datetime.now(
-      datetime.timezone(datetime.timedelta(hours=5, minutes=30))
-  )
-  print(f"GitHub Action Run (IST): {ist_now}")
+def fetch_angel_7days_5m_data(smart_api: SmartConnect, symbol_token: str) -> pd.DataFrame:
+    if not symbol_token:
+        raise ValueError("BANKNIFTY_OPT_TOKEN (ATM CE किंवा PE चा Symbol Token) सेट करा.")
 
-  smart_api = SmartConnect(api_key=API_KEY)
-  totp = pyotp.TOTP(TOTP_KEY).now()
-  session = smart_api.generateSession(CLIENT_ID, MPIN, totp)
+    end_dt = datetime.now()
+    start_dt = end_dt - timedelta(days=CONFIG["lookback_days"])
 
-  if not (session and session.get("status")):
-    err_msg = f"❌ *BANKNIFTY Action Login Failed*\n`{session}`"
-    send_telegram(err_msg)
-    raise RuntimeError(err_msg)
+    all_candles = []
+    current_start = start_dt
 
-  # येथे तुमच्या BANKNIFTY ATM CE/PE चे {लेबल: (exchange, token)} टाका
-  contracts = {
-      # "BANKNIFTY_ATM_CE": ("NFO", "YOUR_CE_TOKEN"),
-      # "BANKNIFTY_ATM_PE": ("NFO", "YOUR_PE_TOKEN"),
-  }
+    # Angel One Historical API chunks मध्ये डेटा उत्तम देतो (३ दिवसांच्या chunks मध्ये मागवूया)
+    while current_start < end_dt:
+        current_end = min(current_start + timedelta(days=3), end_dt)
+        params = {
+            "exchange": CONFIG["exchange"],
+            "symboltoken": str(symbol_token),
+            "interval": CONFIG["interval"],
+            "fromdate": current_start.strftime("%Y-%m-%d 09:15"),
+            "todate": current_end.strftime("%Y-%m-%d 15:30"),
+        }
 
-  signals_found = []
-  from_str = ist_now.strftime("%Y-%m-%d 09:15")
-  to_str = ist_now.strftime("%Y-%m-%d %H:%M")
+        response = smart_api.getCandleData(params)
+        if response and response.get("status") and response.get("data"):
+            all_candles.extend(response["data"])
+        else:
+            print(f"डेटा सूचना ({params['fromdate']} ते {params['todate']}): {response}")
 
-  for label, (exch, tok) in contracts.items():
-    resp = smart_api.getCandleData({
-        "exchange": exch,
-        "symboltoken": tok,
-        "interval": "FIVE_MINUTE",
-        "fromdate": from_str,
-        "todate": to_str,
-    })
-    candles = resp.get("data") or []
-    if len(candles) < 25:
-      continue
+        current_start = current_end + timedelta(minutes=5)
+        time.sleep(0.5)  # Rate limit टाळण्यासाठी थोडा पॉज
+
+    if not all_candles:
+        raise RuntimeError("Angel One मधून कोणत्याही 5-मिनिटांच्या कॅंडल्स मिळाल्या नाहीत. Token किंवा मार्केट वेळ तपासा.")
 
     df = pd.DataFrame(
-        candles, columns=["datetime", "open", "high", "low", "close", "volume"]
+        all_candles,
+        columns=["timestamp", "open", "high", "low", "close", "volume"]
     )
-    ind = compute_indicators(df)
-    sig = check_signal(ind.iloc[-2], ind.iloc[-1])
-    if sig:
-      signals_found.append((label, sig))
+    df["timestamp"] = pd.to_datetime(df["timestamp"])
+    df = df.drop_duplicates(subset=["timestamp"]).sort_values("timestamp").reset_index(drop=True)
+    df["date"] = df["timestamp"].dt.date
 
-  if signals_found:
-    for label, sig in signals_found:
-      msg = (
-          f"⚡ *GitHub Action Alert: BANKNIFTY {label}*\n"
-          f"• Setup: `{sig['setup']}`\n"
-          f"• Time: `{sig['candle_time']}`\n"
-          f"• Entry: `{sig['entry']}` | SL: `{sig['sl']}`\n"
-          f"• Targets: `1:1 -> {sig['t1']}` | `1:2 -> {sig['t2']}` | `1:3 -> {sig['t3']}`\n"
-          f"• Paper Capital: `₹{INITIAL_PAPER_CAPITAL:,.2f}`"
-      )
-      send_telegram(msg)
-  else:
-    # टेस्टिंग किंवा दररोजच्या स्टार्टअप/रन पुष्टीसाठी आवश्यक असल्यास खालील ओळ वापरू शकता
-    send_telegram(
-        f"✅ *GitHub Action Ran ({ist_now.strftime('%H:%M IST')})*\n"
-        f"• Index: `BANKNIFTY` (5-Min)\n"
-        f"• Paper Capital: `₹{INITIAL_PAPER_CAPITAL:,.2f}`\n"
-        f"• Status: No new entry signal on latest bar."
+    for col in ["open", "high", "low", "close", "volume"]:
+        df[col] = pd.to_numeric(df[col], errors="coerce")
+
+    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    return df
+
+
+# ==========================================
+# ३. इंडिकेटर्स कॅल्क्युलेशन (VWAP, KC, MC Dynamic)
+# ==========================================
+def calculate_vwap(df: pd.DataFrame) -> pd.Series:
+    typical_price = (df["high"] + df["low"] + df["close"]) / 3.0
+    tp_vol = typical_price * df["volume"]
+    cum_tp_vol = tp_vol.groupby(df["date"]).cumsum()
+    cum_vol = df["volume"].groupby(df["date"]).cumsum().replace(0, np.nan)
+    return (cum_tp_vol / cum_vol).ffill()
+
+
+def calculate_keltner_channel(df: pd.DataFrame, length: int = 20, mult: float = 1.5):
+    ema = df["close"].ewm(span=length, adjust=False).mean()
+    prev_close = df["close"].shift(1)
+    tr = pd.concat([
+        df["high"] - df["low"],
+        (df["high"] - prev_close).abs(),
+        (df["low"] - prev_close).abs()
+    ], axis=1).max(axis=1)
+    atr = tr.rolling(window=length).mean()
+    upper = ema + (mult * atr)
+    lower = ema - (mult * atr)
+    return upper, lower
+
+
+def calculate_mc_dynamic(df: pd.DataFrame, length: int = 14) -> pd.Series:
+    closes = df["close"].values
+    mc = np.full(len(closes), np.nan)
+    first_valid = length - 1
+    if len(closes) <= first_valid:
+        return pd.Series(mc, index=df.index)
+
+    mc[first_valid] = np.mean(closes[:length])
+    for i in range(first_valid + 1, len(closes)):
+        prev_mc = mc[i - 1]
+        if pd.isna(prev_mc) or prev_mc == 0:
+            mc[i] = closes[i]
+        else:
+            ratio = closes[i] / prev_mc
+            mc[i] = prev_mc + (closes[i] - prev_mc) / (length * (ratio ** 4))
+    return pd.Series(mc, index=df.index)
+
+
+# ==========================================
+# ४. स्ट्रॅटेजी बॅकटेस्टिंग इंजिन (1 Lot + ₹1,00,000 Fund)
+# ==========================================
+def run_strategy_backtest(df: pd.DataFrame):
+    df = df.copy()
+    df["vwap"] = calculate_vwap(df)
+    df["kc_upper"], df["kc_lower"] = calculate_keltner_channel(
+        df, CONFIG["kc_length"], CONFIG["kc_mult"]
     )
+    df["mc_dynamic"] = calculate_mc_dynamic(df, CONFIG["mc_length"])
+
+    current_capital = CONFIG["paper_capital"]
+    qty = CONFIG["lots_per_trade"] * CONFIG["lot_size"]
+    trades = []
+
+    def finalize_trade(trade_obj, exit_time_str, exit_price_val):
+        nonlocal current_capital
+        pnl_pts = exit_price_val - trade_obj["entry_price"]
+        pnl_inr = pnl_pts * qty
+        current_capital += pnl_inr
+        trade_obj["exit_time"] = exit_time_str
+        trade_obj["exit_price"] = round(exit_price_val, 2)
+        trade_obj["pnl_pts"] = round(pnl_pts, 2)
+        trade_obj["pnl_inr"] = round(pnl_inr, 2)
+        trade_obj["capital_after"] = round(current_capital, 2)
+        trade_obj["result"] = "PROFIT" if pnl_inr >= 0 else "LOSS"
+        trades.append(trade_obj)
+        return "PROFIT" if pnl_inr >= 0 else "LOSS"
+
+    for trade_date, day_df in df.groupby("date"):
+        day_df = day_df.reset_index(drop=True)
+        entry_count = 0
+        win_count = 0
+        loss_count = 0
+        in_position = False
+        active_trade = None
+
+        for i in range(1, len(day_df)):
+            row = day_df.iloc[i]
+            prev = day_df.iloc[i - 1]
+
+            if any(pd.isna(x) for x in [row["vwap"], row["kc_upper"], row["kc_lower"], row["mc_dynamic"]]):
+                continue
+
+            if in_position and active_trade is not None:
+                if row["low"] <= active_trade["sl"]:
+                    res = finalize_trade(active_trade, row["timestamp"].strftime("%H:%M"), active_trade["sl"])
+                    if res == "PROFIT":
+                        win_count += 1
+                    else:
+                        loss_count += 1
+                    in_position = False
+                    active_trade = None
+                    continue
+
+                elif row["high"] >= active_trade["target"]:
+                    res = finalize_trade(active_trade, row["timestamp"].strftime("%H:%M"), active_trade["target"])
+                    if res == "PROFIT":
+                        win_count += 1
+                    else:
+                        loss_count += 1
+                    in_position = False
+                    active_trade = None
+                    continue
+
+            if not in_position:
+                if entry_count >= CONFIG["max_trades_per_day"]:
+                    continue
+
+                if entry_count == 2 and (loss_count == 2 or win_count == 2):
+                    continue
+
+                # फक्त Green Candle वरच Buying एंट्री
+                if row["close"] <= row["open"]:
+                    continue
+
+                entry_price = row["close"]
+                sl_price = row["kc_lower"]
+                risk = entry_price - sl_price
+
+                if risk <= 0:
+                    continue
+
+                required_fund = entry_price * qty
+                if current_capital < required_fund:
+                    continue
+
+                # नियम १: VWAP ने KC Lower Band ला खालून वर ब्रेक केले व Green Candle Breakout
+                vwap_broke_lower_up = (prev["vwap"] <= prev["kc_lower"]) and (row["vwap"] > row["kc_lower"])
+                near_lower_band = abs(row["low"] - row["kc_lower"]) <= (row["high"] - row["low"]) * 1.5
+                cond_vwap_breakout = vwap_broke_lower_up and near_lower_band
+
+                # नियम २: VWAP हा MC Dynamic च्या वरती असावा व MC Dynamic ने KC Lower Band जवळ Green Candle ने क्रॉसओव्हर केला असावा
+                vwap_above_mc = row["vwap"] > row["mc_dynamic"]
+                mc_near_lower = abs(row["mc_dynamic"] - row["kc_lower"]) <= (row["kc_upper"] - row["kc_lower"]) * 0.25
+                mc_crossed_lower = (
+                    (prev["low"] <= prev["kc_lower"] and row["close"] > prev["kc_lower"])
+                    or (prev["mc_dynamic"] <= prev["kc_lower"] and row["mc_dynamic"] > prev["kc_lower"])
+                )
+                cond_mc_dynamic = vwap_above_mc and mc_near_lower and mc_crossed_lower
+
+                reason = None
+                if cond_vwap_breakout:
+                    reason = "VWAP Lower Band Breakout (Green Candle)"
+                elif cond_mc_dynamic:
+                    reason = "MC Dynamic + VWAP Above MC (Lower Band Crossover)"
+
+                if reason:
+                    target_price = entry_price + (risk * CONFIG["rr_ratio"])
+                    entry_count += 1
+                    in_position = True
+                    active_trade = {
+                        "date": str(trade_date),
+                        "trade_no": entry_count,
+                        "lots": CONFIG["lots_per_trade"],
+                        "qty": qty,
+                        "entry_time": row["timestamp"].strftime("%H:%M"),
+                        "entry_price": round(entry_price, 2),
+                        "sl": round(sl_price, 2),
+                        "target": round(target_price, 2),
+                        "capital_before": round(current_capital, 2),
+                        "reason": reason,
+                    }
+
+        if in_position and active_trade is not None:
+            last_row = day_df.iloc[-1]
+            finalize_trade(active_trade, last_row["timestamp"].strftime("%H:%M"), last_row["close"])
+
+    return trades, current_capital
+
+
+# ==========================================
+# ५. TELEGRAM अलर्ट रिपोर्ट
+# ==========================================
+def format_telegram_report(trades: list, final_capital: float) -> str:
+    start_capital = CONFIG["paper_capital"]
+    total_pts = sum(t["pnl_pts"] for t in trades)
+    total_inr = final_capital - start_capital
+    return_pct = (total_inr / start_capital * 100) if start_capital > 0 else 0.0
+    wins = sum(1 for t in trades if t["result"] == "PROFIT")
+    losses = sum(1 for t in trades if t["result"] == "LOSS")
+
+    lines = [
+        f"📊 *Angel One BANKNIFTY 7-Day Report (1 Lot)*",
+        f"⏱ Interval: `{CONFIG['interval']}` | R:R `1:{int(CONFIG['rr_ratio'])}` | Qty/Lot: `{CONFIG['lot_size']}`",
+        f"💼 सुरुवातीचा फंड: *₹{start_capital:,.0f}*",
+        f"💰 अंतिम फंड: *₹{final_capital:,.0f}* (`{return_pct:+.2f}%`)",
+        f"━━━━━━━━━━━━━━━━━━━━",
+        f"🔢 एकूण एंट्री: *{len(trades)}* (✅ Win: {wins} | ❌ Loss: {losses})",
+        f"📈 एकूण Points: *{total_pts:+.2f} pts*",
+        f"💵 निव्वळ नफा/तोटा: *₹{total_inr:+,.0f}*",
+        f"━━━━━━━━━━━━━━━━━━━━",
+    ]
+
+    if not trades:
+        lines.append("मागच्या ७ दिवसांत नियमांनुसार कोणतीही एंट्री मिळाली नाही.")
+    else:
+        for t in trades:
+            icon = "✅" if t["result"] == "PROFIT" else "❌"
+            lines.append(
+                f"{icon} *{t['date']}* (Entry #{t['trade_no']} @ `{t['entry_time']}` | `{t['lots']} Lot`)\n"
+                f"   • कारण: _{t['reason']}_\n"
+                f"   • Entry: `{t['entry_price']}` | SL: `{t['sl']}` | Target: `{t['target']}`\n"
+                f"   • Exit (`{t['exit_time']}`): `{t['exit_price']}` → *{t['pnl_pts']:+.2f} pts* (`₹{t['pnl_inr']:+,.0f}`)\n"
+                f"   • फंड: `₹{t['capital_before']:,.0f}` → *₹{t['capital_after']:,.0f}*"
+            )
+
+    return "\n".join(lines)
+
+
+def send_telegram_message(message: str):
+    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
+        print("TELEGRAM_BOT_TOKEN किंवा TELEGRAM_CHAT_ID सेट नाही.\n")
+        print(message)
+        return
+
+    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
+    payload = {
+        "chat_id": TELEGRAM_CHAT_ID,
+        "text": message,
+        "parse_mode": "Markdown",
+    }
+    resp = requests.post(url, json=payload, timeout=15)
+    if resp.status_code != 200:
+        print(f"Telegram अलर्ट पाठवताना त्रुटी: {resp.text}")
+    else:
+        print("Telegram अलर्ट यशस्वीरित्या पाठवला गेला!")
 
 
 if __name__ == "__main__":
-  main()
+    client = login_angel_smartapi()
+    df_7d = fetch_angel_7days_5m_data(client, BANKNIFTY_OPT_TOKEN)
+    executed_trades, final_fund = run_strategy_backtest(df_7d)
+    report_msg = format_telegram_report(executed_trades, final_fund)
+    send_telegram_message(report_msg)
+    
