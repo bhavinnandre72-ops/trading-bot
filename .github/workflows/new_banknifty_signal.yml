@@ -1,12 +1,12 @@
-name: BankNifty Strategy Backtest & Telegram Alert
+name: Angel One SmartAPI BankNifty 7-Day Backtest & Telegram Alert
 
 on:
   schedule:
-    - cron: '30 10 * * 1-5' # सोमवार ते शुक्रवार संध्याकाळी ४:०० IST (10:30 UTC)
-  workflow_dispatch: # GitHub वरून थेट 'Run workflow' दाबून चालवण्यासाठी
+    - cron: '30 10 * * 1-5' # दररोज संध्याकाळी 4:00 PM IST (10:30 UTC)
+  workflow_dispatch: # GitHub वरून थेट 'Run workflow' दाबून कधीही चालवण्यासाठी
 
 jobs:
-  run-backtest:
+  run-angel-backtest:
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -19,12 +19,16 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install pandas numpy requests
+          pip install --upgrade pip
+          pip install smartapi-python pyotp pandas numpy requests
 
-      - name: Run BankNifty Backtest & Send Telegram Alert
+      - name: Run BankNifty Backtest with Angel One SmartAPI
         env:
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
+          ANGEL_CLIENT_ID: ${{ secrets.ANGEL_CLIENT_ID }}
+          ANGEL_MPIN: ${{ secrets.ANGEL_MPIN }}
+          ANGEL_TOTP_SECRET: ${{ secrets.ANGEL_TOTP_SECRET }}
+          BANKNIFTY_OPT_TOKEN: ${{ secrets.BANKNIFTY_OPT_TOKEN }}
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
-          # गरज असल्यास तुमचा ब्रोकर API की येथे टाका:
-          # BROKER_API_KEY: ${{ secrets.BROKER_API_KEY }}
-        run: python backtest_banknifty.py
+        run: python angel_banknifty_backtest.py
