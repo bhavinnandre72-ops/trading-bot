@@ -17,10 +17,10 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install dependencies
+            - name: Install dependencies
         run: |
           pip install --upgrade pip
-          pip install smartapi-python pyotp pandas numpy requests
+          pip install smartapi-python pyotp logzero websocket-client pandas numpy requests
 
       - name: Run BankNifty Backtest with Angel One SmartAPI
         env:
