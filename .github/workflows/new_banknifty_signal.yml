@@ -2,8 +2,8 @@ name: Angel One SmartAPI BankNifty 7-Day Backtest & Telegram Alert
 
 on:
   schedule:
-    - cron: '30 10 * * 1-5' # दररोज संध्याकाळी 4:00 PM IST (10:30 UTC)
-  workflow_dispatch: # GitHub वरून थेट 'Run workflow' दाबून कधीही चालवण्यासाठी
+    - cron: '30 10 * * 1-5'
+  workflow_dispatch:
 
 jobs:
   run-angel-backtest:
@@ -17,7 +17,7 @@ jobs:
         with:
           python-version: '3.11'
 
-            - name: Install dependencies
+      - name: Install dependencies
         run: |
           pip install --upgrade pip
           pip install smartapi-python pyotp logzero websocket-client pandas numpy requests
